@@ -81,6 +81,13 @@ class W4A8Mls:
         self.pending = False
         self.pending_stream = None
 
+        # A single fixed-slot inbox is shared by both decode epochs.
+        self.fixed_buf = None
+        want_fixed = (not use_fabric
+                      and os.environ.get("DG_W4A8_MLS_DECODE_IMPL") != "original"
+                      and os.environ.get("DG_W4A8_MLS_DECODE") not in ("0", "1")
+                      and os.environ.get("DG_W4A8_MLS_DECODE_BF16") != "0")
+        fixed_bytes = int(sizes.get("fixed_peer_bytes", 0)) if want_fixed else 0
         self.uncached_slots = []
         self.combine_slots = []
         self.mailbox = None
@@ -89,8 +96,8 @@ class W4A8Mls:
 
         try:
             # 1. Allocate 2-slot Uncached P2P IPC/Fabric ring
-            for _ in range(2):
-                tensor, ptr, handle = allocate_uncached(uncached_bytes)
+            for slot in range(2):
+                tensor, ptr, handle = allocate_uncached(uncached_bytes + (fixed_bytes if slot == 0 else 0))
                 handles = [None] * ranks
                 dist.all_gather_object(handles, handle, group)
                 peers = open_handles(handles, rank)
@@ -113,6 +120,16 @@ class W4A8Mls:
                         slices=slices,
                     )
                 )
+
+            if fixed_bytes:
+                # The allocator zeroes all counters before handle exchange.
+                self.fixed_buf = torch.zeros(int(sizes["fixed_local_bytes"]), device=tensor.device,
+                                             dtype=torch.uint8)
+                table = [addr + uncached_bytes for addr in self.uncached_slots[0]["peers"]]
+                self.fixed_buf[:8*ranks].view(torch.int64).copy_(
+                    torch.tensor(table, dtype=torch.int64, device=tensor.device))
+                base = int(sizes["fixed_base_offset"])
+                self.fixed_buf[base:base + 4*owner.num_experts].fill_(255)
 
             # 2. Allocate 2-slot Combine P2P ring (cached IPC on single-node, Fabric on supernode)
             for _ in range(2):
@@ -196,12 +213,12 @@ class W4A8Mls:
             owner.l1_output = None
             owner.l2_output = None
 
-            total_ipc_mb = (2 * (uncached_bytes + combine_bytes) + mailbox_bytes) / (1024 * 1024)
+            total_ipc_mb = (2 * (uncached_bytes + combine_bytes) + mailbox_bytes + fixed_bytes) / (1024 * 1024)
             print(
                 f"[rank {rank}] SymmBuffer W4A8-MLS ({peer_memory_mode}, "
                 f"cached_combine={int(cached_combine)}): "
                 f"P2P={total_ipc_mb:.2f} MB (2-slot ring), "
-                f"Local={local_bytes / (1024 * 1024):.2f} MB (1-slot), "
+                f"Local={(local_bytes + (self.fixed_buf.numel() if self.fixed_buf is not None else 0)) / (1024 * 1024):.2f} MB (1-slot), "
                 f"ranks={ranks} experts={owner.num_experts} "
                 f"T_max={owner.num_max_tokens_per_rank} topk={owner.num_topk} "
                 f"H={owner.hidden} IH={owner.intermediate_hidden}",
@@ -278,6 +295,7 @@ class W4A8Mls:
             owner.num_topk,
             float(activation_clamp),
             bool(fast_math),
+            *(() if self.fixed_buf is None else (self.fixed_buf,)),
         )
         self.pending = False
         self.pending_stream = None
@@ -318,5 +336,6 @@ class W4A8Mls:
         if self.local_ptr:
             self.native.free_hip_local_buffer(self.local_ptr)
             self.local_ptr = 0
+        self.fixed_buf = None
         self.local_buffer = None
         self.group = None

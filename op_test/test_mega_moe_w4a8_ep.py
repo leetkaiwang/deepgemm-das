@@ -80,6 +80,7 @@ import sys
 import time
 from contextlib import nullcontext
 from datetime import datetime
+from statistics import median
 
 import torch
 import torch.distributed as dist
@@ -747,8 +748,25 @@ def _write_merged_trace():
           flush=True)
 
 
+def _c256_event_stats(elapsed, warmup, use_graph, impl):
+    # MAX is per iteration, outside the HIP events.
+    rank_max = torch.tensor(elapsed, dtype=torch.float64, device=torch.cuda.current_device())
+    dist.all_reduce(rank_max, op=dist.ReduceOp.MAX)
+    samples = rank_max.cpu().tolist()
+    times = sorted(samples)
+    n = len(times)
+    median = (times[(n - 1) // 2] + times[n // 2]) / 2
+    p95 = times[math.ceil(0.95 * n) - 1]
+    if dist.get_rank() == 0:
+        print("[c256-events] " + json.dumps({
+            "warmup": warmup, "iterations": n, "graph": use_graph, "impl": impl,
+            "max_rank_ms": samples, "median_ms": median, "p95_ms": p95,
+        }), flush=True)
+    return {"max_rank_median": median, "max_rank_p95": p95}
+
+
 def bench_gpu(fn, *args, warmup=BENCH_WARMUP, iters=BENCH_ITERS,
-              barrier_fn=None, use_graph=False, profile_tag=None, **kwargs):
+              barrier_fn=None, use_graph=False, profile_tag=None, max_rank_events=False, **kwargs):
     """W8A8-aligned timing: warmup/iters, per-iter dist.barrier, CUDA graph."""
     for _ in range(warmup):
         out = fn(*args, **kwargs)
@@ -761,6 +779,12 @@ def bench_gpu(fn, *args, warmup=BENCH_WARMUP, iters=BENCH_ITERS,
             out = fn(*args, **kwargs)
         torch.cuda.synchronize()
         _BENCH_GRAPHS.append(graph)
+        if max_rank_events:
+            for _ in range(warmup):
+                if barrier_fn is not None:
+                    barrier_fn()
+                graph.replay()
+            torch.cuda.synchronize()
     if dist.is_initialized() and dist.get_rank() == 0:
         print(f"[bench-mode] {fn.__name__}: {'cuda_graph' if graph is not None else 'eager'}",
               flush=True)
@@ -776,14 +800,20 @@ def bench_gpu(fn, *args, warmup=BENCH_WARMUP, iters=BENCH_ITERS,
         else:
             out = fn(*args, **kwargs)
         ends[i].record()
+        if max_rank_events and graph is not None:
+            ends[i].synchronize()
     torch.cuda.synchronize()
-    times = sorted(s.elapsed_time(e) for s, e in zip(starts, ends))
+    elapsed = [s.elapsed_time(e) for s, e in zip(starts, ends)]
+    times = sorted(elapsed)
     stats = {
         "median": times[iters // 2],
         "p95": times[min(iters - 1, int(iters * 0.95))],
         "min": times[0],
         "mean": sum(times) / iters,
     }
+    if max_rank_events:
+        impl = os.environ.get("DG_W4A8_MLS_DECODE_IMPL") or "opt"
+        stats.update(_c256_event_stats(elapsed, warmup, use_graph, impl))
     if W4A8_PROFILE and profile_tag:
         # graph replay would hide the individual kernels in the trace.
         _capture_stage_trace(profile_tag, fn, args, kwargs)
@@ -875,6 +905,117 @@ def _emit_case_result(row: dict) -> None:
 # ---------------------------------------------------------------------------
 # Per-rank driver
 # ---------------------------------------------------------------------------
+def _verify_c256_decode(fused_args, local_device):
+    """Trace one untimed eager call per node while all ranks participate."""
+    import tempfile
+
+    capture = local_device == 0
+    context = torch.profiler.profile(
+        activities=[torch.profiler.ProfilerActivity.CPU, torch.profiler.ProfilerActivity.CUDA],
+    ) if capture else nullcontext()
+    dist.barrier()
+    with context as prof:
+        fused_mega_moe_w4a8_per_rank(*fused_args)
+        torch.cuda.synchronize()
+    passed = True
+    if capture:
+        with tempfile.TemporaryDirectory() as directory:
+            trace = os.path.join(directory, "decode.json")
+            prof.export_chrome_trace(trace)
+            with open(trace, encoding="utf-8") as f:
+                kernels = {event["name"] for event in json.load(f)["traceEvents"]
+                           if event.get("cat") == "kernel"}
+        impl = os.environ.get("DG_W4A8_MLS_DECODE_IMPL") or "opt"
+        math_arg = "true" if FAST_MATH else "false"
+        expected = (f"w4a8_mls_decode_4w_kernel<true, {math_arg}>" if impl == "original" or not FAST_MATH
+                    else "w4a8_mls_decode_4w_opt_fixed_kernel")
+        decode = sorted(name for name in kernels if expected in name)
+        other = sorted(name for name in kernels
+                       if ("w4a8_mls_fused_kernel" in name or "mega_moe_w4a8_kernel" in name
+                           or ("w4a8_mls_decode_" in name and expected not in name)))
+        passed = bool(decode) and not other
+        print(f"[decode-check] rank={dist.get_rank()} pass={int(passed)} impl={impl} "
+              f"decode={decode} unexpected={other}", flush=True)
+    flag = torch.tensor(int(passed), device=torch.cuda.current_device(), dtype=torch.int32)
+    dist.all_reduce(flag, op=dist.ReduceOp.MIN)
+    if not flag.item():
+        raise RuntimeError("Profiler did not confirm W4A8 MLS Decode4W")
+
+
+def _compare_c256_round(fused_args, local_device, warmup, iters, trace):
+    """Capture both implementations against the same inputs and IPC epoch ring."""
+    key = "DG_W4A8_MLS_DECODE_IMPL"
+    original_y, sym_buf = fused_args[-2:]
+    outputs = {"original": original_y, "opt": torch.empty_like(original_y)}
+    graphs = {}
+    # The comparison must exercise the production default with no override.
+    try:
+        for impl, out in outputs.items():
+            if impl == "original":
+                os.environ[key] = impl
+            else:
+                os.environ.pop(key, None)
+            args = (*fused_args[:-2], out, sym_buf)
+            if trace:
+                _verify_c256_decode(args, local_device)
+            for _ in range(warmup):
+                fused_mega_moe_w4a8_per_rank(*args)
+            torch.cuda.synchronize()
+            dist.barrier()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                fused_mega_moe_w4a8_per_rank(*args)
+            graphs[impl] = graph
+            _BENCH_GRAPHS.append(graph)
+    finally:
+        os.environ.pop(key, None)
+
+    order = ("original", "opt")
+    elapsed = {impl: [] for impl in order}
+    start, end = (torch.cuda.Event(enable_timing=True) for _ in range(2))
+    matched = torch.ones((), device=original_y.device, dtype=torch.int32)
+    for i in range(-warmup, iters):
+        # Swap the first runner each pair to balance ordering and cache effects.
+        for impl in (order if i % 2 == 0 else order[::-1]):
+            dist.barrier()
+            start.record()
+            graphs[impl].replay()
+            end.record()
+            end.synchronize()
+            if i >= 0:
+                elapsed[impl].append(start.elapsed_time(end))
+        # Compare every BF16 bit, including signed zero, outside both events.
+        matched &= (original_y.view(torch.int16) == outputs["opt"].view(torch.int16)).all().int()
+    dist.all_reduce(matched, op=dist.ReduceOp.MIN)
+    if not matched.item():
+        raise RuntimeError("Original and opt Decode4W graph outputs differ")
+    stats = {impl: _c256_event_stats(elapsed[impl], warmup, True, impl) for impl in order}
+    if dist.get_rank() == 0:
+        print(f"[c256-compare] bit_exact=1 ranks={dist.get_world_size()} pairs={iters} "
+              f"original_ms={stats['original']['max_rank_median']:.6f} "
+              f"opt_ms={stats['opt']['max_rank_median']:.6f}", flush=True)
+    return stats, outputs["opt"]
+
+
+def _compare_c256_graphs(fused_args, local_device, warmup, iters):
+    """Recapture each round on the same weights and IPC allocation."""
+    rounds = int(os.environ.get("DG_C256_ROUNDS", "3"))
+    if rounds < 1:
+        raise ValueError("DG_C256_ROUNDS must be positive")
+    samples = {"original": [], "opt": []}
+    for r in range(rounds):
+        stats, output = _compare_c256_round(fused_args, local_device, warmup, iters, trace=(r == 0))
+        for name in samples:
+            samples[name].append(stats[name]["max_rank_median"])
+    original = median(samples["original"])
+    opt = median(samples["opt"])
+    if dist.get_rank() == 0:
+        print(f"[c256-rounds] rounds={rounds} iterations={iters} "
+              f"original_ms={original:.6f} opt_ms={opt:.6f} "
+              f"latency_reduction={100 * (1 - opt / original):.2f}%", flush=True)
+    return {"median": opt, "max_rank_median": opt}, output
+
+
 def ep_per_rank(local_rank, num_ranks, num_experts, top_k, tokens, hidden_size,
                 intermediate_size, async_mode, rank_offset=0):
     local_device = local_rank
@@ -912,57 +1053,81 @@ def ep_per_rank(local_rank, num_ranks, num_experts, top_k, tokens, hidden_size,
     # --- aligned input generation (same RNG order as mega-moe reference) ---
     torch.manual_seed(rank + 1 + SEED_OFFSET)
     torch.cuda.manual_seed(rank + 1 + SEED_OFFSET)
-    x_bf16 = torch.rand(tokens_local, hidden_size, device=device, dtype=torch.bfloat16)
-    score_logits = torch.rand(
-        tokens_local, num_experts, device=device, dtype=torch.float32)
-    routing_logits = None
-    if HOT_RANKS:
-        if (len(set(HOT_RANKS)) != len(HOT_RANKS)
-                or not all(0 <= r < num_ranks for r in HOT_RANKS)
-                or len(HOT_RANKS) >= num_ranks
-                or ZERO_TOKEN_RANK >= 0 or BALANCED_TOPK
-                or not 1.5 <= HOT_RATIO <= 2.0):
-            raise ValueError("invalid DG_TEST_HOT_RANKS / DG_TEST_HOT_RATIO configuration")
-        # Gumbel top-k samples experts without replacement. A log-weight
-        # bias gives selected destination ranks approximately HOT_RATIO times
-        # the ordinary rank load; adding a bias to uniform scores would
-        # instead send almost every routing item to the hot ranks.
-        routing_logits = -torch.log(-torch.log(score_logits.clamp(1e-6, 1.0 - 1e-6)))
-        for hot_rank in HOT_RANKS:
-            begin = hot_rank * num_local_experts
-            routing_logits[:, begin:begin + num_local_experts] += math.log(HOT_RATIO)
-    if ZERO_TOKEN_RANK >= 0:
-        if ZERO_TOKEN_RANK >= num_ranks:
-            raise RuntimeError(
-                f"DG_TEST_ZERO_TOKEN_RANK={ZERO_TOKEN_RANK} >= num_ranks={num_ranks}")
-        begin = ZERO_TOKEN_RANK * num_local_experts
-        end = begin + num_local_experts
-        score_logits[:, begin:end] = -torch.inf
-        if rank == 0:
-            print(f"[test] zero-token rank={ZERO_TOKEN_RANK}, "
-                  f"global experts=[{begin}, {end})", flush=True)
-    score = torch.softmax(score_logits, dim=-1)
-    topk_weights, topk_ids = torch.topk(score, top_k)
-    if routing_logits is not None:
-        # Change only routing/load. Using Gumbel scores as combine weights
-        # would also amplify output magnitudes and test a different numeric
-        # distribution than the ordinary dense regression.
-        topk_ids = torch.topk(routing_logits, top_k).indices
-    del routing_logits
-    if BALANCED_TOPK:
-        # Keep the RNG calls above so x/weights are bit-identical to the
-        # random-routing run; only the routing table is replaced.
-        route = (rank * tokens_local * top_k
-                 + torch.arange(tokens_local * top_k, device=device,
-                                dtype=torch.int64))
-        topk_ids = (route.view(tokens_local, top_k) % num_experts).contiguous()
-        topk_weights = torch.full(
-            (tokens_local, top_k), 1.0 / top_k, device=device,
-            dtype=torch.float32,
-        )
-        expected_per_expert = num_ranks * tokens_local * top_k // num_experts
-        print(f"[rank {rank}] balanced topk: {expected_per_expert} items/expert, "
-              f"{expected_per_expert * num_local_experts} rows/rank", flush=True)
+    route_path = os.environ.get("DG_C256_ROUTE_CASE")
+    if route_path:
+        from c256_decode_routes import SHAPE, SOURCE_ROWS, load_case
+
+        if HOT_RANKS or ZERO_TOKEN_RANK >= 0 or BALANCED_TOPK or STAGE_TIMING:
+            raise ValueError("C256 replay requires unmodified routes and the full decode kernel")
+        if (hidden_size, intermediate_size, top_k, num_experts) != SHAPE:
+            raise ValueError("C256 replay requires H=5120 IH=2304 topk=6 and 384 experts")
+        route_case = load_case(route_path)
+        ids, weights = route_case.shards(num_ranks)
+        if ids.shape[1] != tokens_local:
+            raise ValueError("Requested token count differs from the C256 shard")
+        digests = [None] * num_ranks
+        dist.all_gather_object(digests, (route_case.sample, route_case.layer, route_case.digest()))
+        if len(set(digests)) != 1:
+            raise ValueError(f"C256 fixtures differ across ranks: {digests}")
+        topk_ids = torch.from_numpy(ids[rank]).to(device=device, dtype=torch.int64)
+        topk_weights = torch.from_numpy(weights[rank]).to(device=device)
+        original_rank, split = divmod(rank, num_ranks // 8)
+        rng = torch.Generator(device=torch.device("cuda", device)).manual_seed(original_rank + 1 + SEED_OFFSET)
+        source_rows = torch.rand(SOURCE_ROWS, hidden_size, device=device, dtype=torch.bfloat16,
+                                 generator=rng)
+        x_bf16 = source_rows[split * tokens_local:(split + 1) * tokens_local].contiguous()
+    else:
+        x_bf16 = torch.rand(tokens_local, hidden_size, device=device, dtype=torch.bfloat16)
+        score_logits = torch.rand(
+            tokens_local, num_experts, device=device, dtype=torch.float32)
+        routing_logits = None
+        if HOT_RANKS:
+            if (len(set(HOT_RANKS)) != len(HOT_RANKS)
+                    or not all(0 <= r < num_ranks for r in HOT_RANKS)
+                    or len(HOT_RANKS) >= num_ranks
+                    or ZERO_TOKEN_RANK >= 0 or BALANCED_TOPK
+                    or not 1.5 <= HOT_RATIO <= 2.0):
+                raise ValueError("invalid DG_TEST_HOT_RANKS / DG_TEST_HOT_RATIO configuration")
+            # Gumbel top-k samples experts without replacement. A log-weight
+            # bias gives selected destination ranks approximately HOT_RATIO times
+            # the ordinary rank load; adding a bias to uniform scores would
+            # instead send almost every routing item to the hot ranks.
+            routing_logits = -torch.log(-torch.log(score_logits.clamp(1e-6, 1.0 - 1e-6)))
+            for hot_rank in HOT_RANKS:
+                begin = hot_rank * num_local_experts
+                routing_logits[:, begin:begin + num_local_experts] += math.log(HOT_RATIO)
+        if ZERO_TOKEN_RANK >= 0:
+            if ZERO_TOKEN_RANK >= num_ranks:
+                raise RuntimeError(
+                    f"DG_TEST_ZERO_TOKEN_RANK={ZERO_TOKEN_RANK} >= num_ranks={num_ranks}")
+            begin = ZERO_TOKEN_RANK * num_local_experts
+            end = begin + num_local_experts
+            score_logits[:, begin:end] = -torch.inf
+            if rank == 0:
+                print(f"[test] zero-token rank={ZERO_TOKEN_RANK}, "
+                      f"global experts=[{begin}, {end})", flush=True)
+        score = torch.softmax(score_logits, dim=-1)
+        topk_weights, topk_ids = torch.topk(score, top_k)
+        if routing_logits is not None:
+            # Change only routing/load. Using Gumbel scores as combine weights
+            # would also amplify output magnitudes and test a different numeric
+            # distribution than the ordinary dense regression.
+            topk_ids = torch.topk(routing_logits, top_k).indices
+        del routing_logits
+        if BALANCED_TOPK:
+            # Keep the RNG calls above so x/weights are bit-identical to the
+            # random-routing run; only the routing table is replaced.
+            route = (rank * tokens_local * top_k
+                     + torch.arange(tokens_local * top_k, device=device,
+                                    dtype=torch.int64))
+            topk_ids = (route.view(tokens_local, top_k) % num_experts).contiguous()
+            topk_weights = torch.full(
+                (tokens_local, top_k), 1.0 / top_k, device=device,
+                dtype=torch.float32,
+            )
+            expected_per_expert = num_ranks * tokens_local * top_k // num_experts
+            print(f"[rank {rank}] balanced topk: {expected_per_expert} items/expert, "
+                  f"{expected_per_expert * num_local_experts} rows/rank", flush=True)
     topk_ids = topk_ids.to(torch.int64).contiguous()
     topk_weights = topk_weights.to(torch.float32).contiguous()
 
@@ -1000,21 +1165,38 @@ def ep_per_rank(local_rank, num_ranks, num_experts, top_k, tokens, hidden_size,
                 print(f"[expert-load] confirmed zero-token rank="
                       f"{ZERO_TOKEN_RANK}, sum=0", flush=True)
 
-    del score
-    torch.cuda.empty_cache()
+    if route_path:
+        torch.cuda.empty_cache()
+        w13_u4 = torch.empty((num_local_experts, 2 * intermediate_size, hidden_size),
+                             device=device, dtype=torch.int8)
+        w2_u4 = torch.empty((num_local_experts, hidden_size, intermediate_size),
+                            device=device, dtype=torch.int8)
+        w13_scale = torch.empty((num_local_experts, 2 * intermediate_size),
+                                device=device, dtype=torch.float32)
+        w2_scale = torch.empty((num_local_experts, hidden_size), device=device, dtype=torch.float32)
+        for local_expert in range(num_local_experts):
+            expert = rank * num_local_experts + local_expert
+            rng = torch.Generator(device=torch.device("cuda", device)).manual_seed(10_000 + expert + SEED_OFFSET)
+            w13_u4[local_expert].random_(0, 16, generator=rng)
+            w2_u4[local_expert].random_(0, 16, generator=rng)
+            w13_scale[local_expert].uniform_(0.001, 0.021, generator=rng)
+            w2_scale[local_expert].uniform_(0.001, 0.021, generator=rng)
+    else:
+        del score
+        torch.cuda.empty_cache()
 
-    w13_u4 = torch.randint(
-        0, 15, (num_local_experts, 2 * intermediate_size, hidden_size),
-        device=device, dtype=torch.int8,
-    )
-    w2_u4 = torch.randint(
-        0, 15, (num_local_experts, hidden_size, intermediate_size),
-        device=device, dtype=torch.int8,
-    )
-    w13_scale = torch.rand(num_local_experts, 2 * intermediate_size,
-                           device=device, dtype=torch.float32).mul_(0.02).add_(0.001)
-    w2_scale = torch.rand(num_local_experts, hidden_size,
-                          device=device, dtype=torch.float32).mul_(0.02).add_(0.001)
+        w13_u4 = torch.randint(
+            0, 15, (num_local_experts, 2 * intermediate_size, hidden_size),
+            device=device, dtype=torch.int8,
+        )
+        w2_u4 = torch.randint(
+            0, 15, (num_local_experts, hidden_size, intermediate_size),
+            device=device, dtype=torch.int8,
+        )
+        w13_scale = torch.rand(num_local_experts, 2 * intermediate_size,
+                               device=device, dtype=torch.float32).mul_(0.02).add_(0.001)
+        w2_scale = torch.rand(num_local_experts, hidden_size,
+                              device=device, dtype=torch.float32).mul_(0.02).add_(0.001)
 
     # --- fused weights: tile256 gate/up + HIPC N32 pack (deepgemm.mega) ---
     l1_fused, l2_fused = megamoe.transform_weights_for_mega_moe(
@@ -1136,16 +1318,29 @@ def ep_per_rank(local_rank, num_ranks, num_experts, top_k, tokens, hidden_size,
                        sym_buf.num_max_tokens_per_rank, top_k):
         y = torch.zeros(tokens_local, hidden_size, device=device, dtype=torch.bfloat16)
         fused_args = (x_bf16, topk_ids, topk_weights, l1_fused, l2_fused, y, sym_buf)
+        if route_path:
+            if (getattr(sym_buf, "_w4a8_mls", None) is None
+                    or os.environ.get("DG_W4A8_MLS_DECODE") != "4"
+                    or os.environ.get("DG_W4A8_MLS_DECODE_BF16") != "1"):
+                raise RuntimeError("C256 replay requires W4A8 MLS Decode4W with BF16 return")
         print(f"[rank {rank}] fused enter", flush=True)
-        t_mega, y = bench_gpu(
-            fused_mega_moe_w4a8_per_rank, *fused_args,
-            warmup=fused_warmup, iters=fused_iters, barrier_fn=barrier_fn,
-            use_graph=fused_use_graph, profile_tag="MEGAMOE_FUSED",
-        )
+        if route_path and os.environ.get("DG_C256_COMPARE") == "1":
+            if not FAST_MATH or not fused_use_graph or "DG_W4A8_MLS_DECODE_IMPL" in os.environ:
+                raise ValueError("Paired comparison requires fast math and --graph --impl compare")
+            t_mega, y = _compare_c256_graphs(fused_args, local_device, fused_warmup, fused_iters)
+        else:
+            if route_path:
+                _verify_c256_decode(fused_args, local_device)
+            t_mega, y = bench_gpu(
+                fused_mega_moe_w4a8_per_rank, *fused_args,
+                warmup=fused_warmup, iters=fused_iters, barrier_fn=barrier_fn,
+                use_graph=fused_use_graph, profile_tag="MEGAMOE_FUSED",
+                max_rank_events=bool(route_path),
+            )
         print(f"[rank {rank}] fused return", flush=True)
         torch.cuda.synchronize()
         dist.barrier()
-        fused_ms = float(t_mega["median"])
+        fused_ms = float(t_mega.get("max_rank_median", t_mega["median"]))
         print(f"[rank {rank}] fused W4A8 {t_mega} ms", flush=True)
 
         if STAGE_TIMING:
@@ -1185,7 +1380,7 @@ def ep_per_rank(local_rank, num_ranks, num_experts, top_k, tokens, hidden_size,
             dist.all_reduce(flag, op=dist.ReduceOp.MIN)
             all_pass = int(flag.item()) == 1
             golden_ms = float(t_ref["median"])
-            speedup = golden_ms / fused_ms if fused_ms > 0 else 0.0
+            speedup = golden_ms / fused_ms if fused_ms > 0 and not route_path else None
         else:
             passed, max_abs = True, 0.0
             golden_ms, speedup = None, None

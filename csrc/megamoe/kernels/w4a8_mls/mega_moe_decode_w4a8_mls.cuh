@@ -3,24 +3,6 @@
 
 #pragma once
 
-// Generic gfx938 W4A8 MLS Decode MegaMoE kernels (zero-grid-sync hang_fix + CUDA Graph safe):
-//   - Shares the EXACT SAME 5D U1_OFFSET_BIN Tile-Major weights as W4A8 MLS Prefill
-//     (zero duplicate weight memory for both PD-separated and PD-colocated deployments).
-//   - Full shape generality:
-//       * ANY H >= 256 (H % 256 == 0), IH >= 256 (IH % 256 == 0)
-//       * ANY topk in [1, 32], EP1-32 (num_ranks <= 32), epr <= 128, E <= 1024
-//       * Dynamic T (including T=0 empty rank & tot_blks=0 empty dest rank)
-//   - Two complementary high-occupancy engines selected by T*topk/epr:
-//       1) w4a8_mls_decode_1w_kernel<kFastMath> (64t, 2 KiB LDS, <=96 VGPR, Occ<=32, 0 s_barrier):
-//          1-wave BM=16 with 3-deep B prefetch + Direct BF16 P2P Combine (no Phase 4).
-//          Optimal for small-batch PD-separated Decode (T*topk <= 10*epr).
-//       2) w4a8_mls_decode_4w_kernel<kBf16Combine, kFastMath> (256t, 8 KiB LDS, Occ<=6):
-//          4-wave adaptive BM=16/32/64 with 3-deep B prefetch.
-//          - kBf16Combine=true : Direct BF16 P2P Combine (PD-separated larger T).
-//          - kBf16Combine=false: INT8-Blk256 Combine (100% wire-compatible with Prefill for
-//                                PD-colocated heterogeneous rank interop!).
-//   - Device-managed 2-slot ring via loc->device_epoch -> 100% CUDA Graph Capture & Replay safe.
-
 #include <hip/hip_runtime.h>
 #include <hip/hip_bf16.h>
 #include <cstdint>
@@ -46,9 +28,6 @@ __device__ __forceinline__ uint32_t binsearch_etot_smem(
     return static_cast<uint32_t>(__builtin_hcu_readfirstlane(uint32_t(lo)));
 }
 
-// Wave-uniform atomic fetch-add on lane 0 returning an SGPR (`=s`).
-// Zero C++ divergent branches -> LLVM DivergenceAnalysis sees a 100% uniform SGPR,
-// completely preventing AMDGPU StructurizeCFG divergent-loop miscompilation.
 __device__ __forceinline__ uint32_t wave_atomic_add_u32(uint32_t* ptr, uint32_t inc) {
     const uint64_t saddr = to_scalar_addr(ptr);
     uint64_t saved_exec;
@@ -68,7 +47,6 @@ __device__ __forceinline__ uint32_t wave_atomic_add_u32(uint32_t* ptr, uint32_t 
     return s_ret;
 }
 
-// Wave-uniform global GLC load on lane 0 returning an SGPR (`=s`).
 __device__ __forceinline__ uint32_t wave_load_glc_u32(const uint32_t* ptr) {
     const uint64_t saddr = to_scalar_addr(ptr);
     uint64_t saved_exec;
@@ -87,7 +65,6 @@ __device__ __forceinline__ uint32_t wave_load_glc_u32(const uint32_t* ptr) {
     return s_val;
 }
 
-// Wave-uniform spin until *ptr >= target (0 C++ divergent branches).
 __device__ __forceinline__ void wave_spin_ge_u32(const uint32_t* ptr, uint32_t target) {
     const uint32_t tgt = __builtin_hcu_readfirstlane(target);
     while (wave_load_glc_u32(ptr) < tgt) {
@@ -95,11 +72,9 @@ __device__ __forceinline__ void wave_spin_ge_u32(const uint32_t* ptr, uint32_t t
     }
 }
 
-// Wave-uniform global store of a 32-bit value on lane 0 (0 C++ divergent branches).
 __device__ __forceinline__ void wave_store_glc_u32(uint32_t* ptr, uint32_t val) {
     const uint64_t saddr = to_scalar_addr(ptr);
     uint64_t saved_exec;
-    const uint32_t v_off = 0u;
     const uint32_t v_val = val;
     asm volatile(
         "s_and_saveexec_b64 %0, 1\n\t"
@@ -107,14 +82,10 @@ __device__ __forceinline__ void wave_store_glc_u32(uint32_t* ptr, uint32_t val) 
         "s_waitcnt vmcnt(0)\n\t"
         "s_mov_b64 exec, %0\n"
         : "=&s"(saved_exec)
-        : "v"(v_off), "v"(v_val), "s"(saddr)
+        : "v"(uint32_t(0)), "v"(v_val), "s"(saddr)
         : "scc", "memory");
 }
 
-// ============================================================================
-// 1-wave (64t) BM=16 U1_OFFSET_BIN K-loop: ZERO s_barrier, 3-deep B prefetch
-//   Supports arbitrary [stage_begin, stage_end) slices for Dynamic Split-K=2!
-// ============================================================================
 __device__ __forceinline__ void mls_1wave_bm16_kloop_ob_p3_slice(
     const int8_t* __restrict__ matA,
     const int8_t* __restrict__ matB_tile,
@@ -230,9 +201,6 @@ __device__ __forceinline__ void mls_1wave_bm16_kloop_ob_p3_slice(
     }
 }
 
-// ============================================================================
-// 4-wave (256t) BM=16/32/64 U1_OFFSET_BIN K-loop: 3-deep B prefetch, <=8 KiB LDS
-// ============================================================================
 template <int BM>
 __device__ __forceinline__ void mls_4wave_kloop_ob_p3(
     const int8_t* __restrict__ matA,
@@ -372,11 +340,6 @@ __device__ __forceinline__ void mls_4wave_kloop_ob_p3(
     }
 }
 
-// ============================================================================
-// Single-CTA Fused Phase 0 + 1A + 1B + rank_barrier(0) + Transposed Pull Table
-//   - Zero LDS usage; works identically for Threads=64 (Decode1W) and 256 (Decode4W)
-//   - 100% wire-compatible with Prefill w4a8_mls_fused_kernel
-// ============================================================================
 template <int Threads>
 __device__ __forceinline__ void decode_setup_phase01(
     const MlsFusedParams& P,
@@ -426,7 +389,6 @@ __device__ __forceinline__ void decode_setup_phase01(
         loc->phase_args[21] = P.div_nr_pk;
     }
 
-    // Phase 0: Histogram topk_idx directly into L2-cached loc->send_cnt (already zeroed by prepare)
     const uint32_t tot_pairs = uint32_t(T) * uint32_t(topk);
     for (uint32_t p = uint32_t(tid); p < tot_pairs; p += uint32_t(Threads)) {
         const int64_t e64 = in_topk_idx[p];
@@ -438,8 +400,6 @@ __device__ __forceinline__ void decode_setup_phase01(
     if constexpr (Threads > 64) __syncthreads();
     asm volatile("buffer_wbinvl1_vol\n" ::: "memory");
 
-    // Phase 1A: Wave 0 computes exclusive prefix sum over L2-cached send_cnt;
-    // then ALL Threads (4 waves in Decode4W, 1 wave in Decode1W) push peer_rcnt/peer_roff in parallel!
     if (tid < 64) {
         uint32_t running_tot = 0u;
         for (int base = 0; base < active_etot; base += 64) {
@@ -479,7 +439,6 @@ __device__ __forceinline__ void decode_setup_phase01(
     __threadfence();
     if constexpr (Threads > 64) __syncthreads();
 
-    // Phase 1B: Scatter my_send_packed using loc->send_cur
     const FastDivU32 div_topk = FastDivU32::unpack_u64(P.div_topk_pk);
     for (uint32_t p = uint32_t(tid); p < tot_pairs; p += uint32_t(Threads)) {
         const uint32_t tok = div_topk.div(p);
@@ -498,7 +457,6 @@ __device__ __forceinline__ void decode_setup_phase01(
     if constexpr (Threads > 64) __syncthreads();
 
     // Build transposed Pull lookup tables in loc->send_off[0..active_etot] & loc->send_cur[0..active_etot-1]
-    // (send_cnt/send_off/send_cur are free after Barrier(0)!), plus exp_cnt/exp_row128/exp_blk_pref.
     const uint32_t* my_rcnt = reinterpret_cast<const uint32_t*>(my_u + P.u_off.off_recv_cnt);
     const uint32_t* my_roff = reinterpret_cast<const uint32_t*>(my_u + P.u_off.off_recv_src_off);
     const FastDivU32 div_nr = FastDivU32::unpack_u64(P.div_nr_pk);
@@ -632,12 +590,6 @@ __device__ __forceinline__ void decode_setup_phase01(
     }
 }
 
-// ============================================================================
-// All-Wave Parallel 1-Wave Dynamic Pull (ZERO LDS, ZERO s_barrier, 0 Async Hazards)
-//   Each wave claims 1 token row at a time via loc->req_head, copies H bytes
-//   from remote UncachedIpc into L2-cached l1_a_i8, and signals blk_arrived[pb].
-//   Deadlock-free down to 1 single wave!
-// ============================================================================
 __device__ __forceinline__ void decode_pull_1wave_loop(
     LocalWorkHeader* loc,
     uint8_t* const* peers_u,
@@ -731,11 +683,6 @@ __device__ __forceinline__ void decode_pull_1wave_loop(
     }
 }
 
-// ============================================================================
-// Low-VGPR Generic Full-Row BF16 -> INT8 + {scale, rsum} (single-buffered cur[5])
-//   - Works for both 1-wave (step=1, warp_id=0) and 4-wave (step=4, warp_id=0..3)
-//   - 1-pass for IH <= 2560 (20 VGPRs, 0 spill); 2-pass streaming for IH > 2560
-// ============================================================================
 template <int RowStep>
 __device__ __forceinline__ void decode_fullrow_bf16_to_i8_sfrsum(
     const uint16_t* __restrict__ bf16_in,
@@ -877,10 +824,6 @@ __device__ __forceinline__ void decode_fullrow_bf16_to_i8_sfrsum(
     }
 }
 
-// ============================================================================
-// Direct BF16 L2 Epilogue (ZERO LDS, ZERO s_barrier, 16-byte coalesced P2P stores)
-//   Works for M_TILES in {1, 2, 4} (BM = 16, 32, 64) in BOTH Decode1W and Decode4W!
-// ============================================================================
 template <int M_TILES>
 __device__ __forceinline__ void decode_l2_epilogue_bf16_p2p(
     const vec4_int (&acc)[M_TILES][4],
@@ -954,12 +897,6 @@ __device__ __forceinline__ void decode_l2_epilogue_bf16_p2p(
     }
 }
 
-// ============================================================================
-// Coalesced 512-Byte P2P BF16 L2 Epilogue for Decode4W<kBf16Combine=true>
-//   Reuses existing 8 KiB smem_a (16 rows x 256 BF16 = 8192 B, XOR bank-swizzled)
-//   so 32 consecutive lanes write ONE contiguous 512-byte row to ONE dst_r!
-//   Cuts cross-rank P2P store transactions by 8x on EP8/EP32!
-// ============================================================================
 template <int M_TILES>
 __device__ __forceinline__ void decode_l2_epilogue_bf16_p2p_coalesced(
     vec4_int (&acc)[M_TILES][4],
@@ -1046,11 +983,6 @@ __device__ __forceinline__ void decode_l2_epilogue_bf16_p2p_coalesced(
     }
 }
 
-// ============================================================================
-// 8-KiB LDS INT8-Blk256 L2 Epilogue for Decode4W<kBf16Combine=false> (PD-colocated)
-//   Supports BM in {16, 32, 64} using only 4.6 KiB of smem_a (keeps Occ=6!)
-//   Bit-identical wire format with Prefill l2_mls_256t_blk256_tile_ob!
-// ============================================================================
 template <int BM>
 __device__ __forceinline__ void decode_l2_epilogue_i8_blk256_8k(
     vec4_int (&acc)[BM / 16][4],
@@ -1169,7 +1101,6 @@ __device__ __forceinline__ void decode_l2_epilogue_i8_blk256_8k(
     const int lc1_c16 = (l2_bands[1] * 32 + cg_ep * 8) >> 4;
     const int lc_sub8 = cg_ep & 1;
 
-    // Swizzle & store 16 rows at a time (uses only 4096 B LDS!)
     #pragma unroll
     for (int mi = 0; mi < M_TILES; ++mi) {
         const int flip8 = (r_ep >> 3) & 1;
@@ -1212,10 +1143,6 @@ __device__ __forceinline__ void decode_l2_epilogue_i8_blk256_8k(
     }
 }
 
-// ============================================================================
-// Direct BF16 Phase 5 TopK-Sum (1-wave per (tok, 256-col) block, 0 s_barrier)
-//   Works for ANY H % 256 == 0, ANY topk in [1, 32], ANY T >= 0
-// ============================================================================
 __device__ __forceinline__ void decode_phase5_bf16_topksum_wave(
     LocalWorkHeader* loc,
     const uint8_t* my_c_base,
@@ -1301,10 +1228,6 @@ __device__ __forceinline__ void decode_phase5_bf16_topksum_wave(
     }
 }
 
-// ============================================================================
-// KERNEL 1: Generic 1-Wave (64t) Decode Kernel (BM=16, 0 s_barrier, BF16 Combine)
-//   Target: <=96 VGPR, 0 spill, 2048 B LDS, Occ up to 32 CTAs/CU!
-// ============================================================================
 template <bool kFastMath>
 __launch_bounds__(64, 16)
 __global__ void w4a8_mls_decode_1w_kernel(const MlsFusedParams P)
@@ -1324,7 +1247,6 @@ __global__ void w4a8_mls_decode_1w_kernel(const MlsFusedParams P)
 
     const uint32_t sm_idx = wave_atomic_add_u32(&loc->hf_words[HF_ENTRY_ID], 1u);
 
-    // Phase 0-1B: Single-wave fast setup + rank_barrier(0) + transposed Pull table
     if (sm_idx == 0u) {
         decode_setup_phase01<64>(P, loc, ep, peers_u, peers_c, my_c, my_mb, lane_id, lane_id);
     } else {
@@ -1343,11 +1265,9 @@ __global__ void w4a8_mls_decode_1w_kernel(const MlsFusedParams P)
     const int active_etot       = num_ranks * epr;
     const FastDivU32 div_nr     = FastDivU32::unpack_u64(P.div_nr_pk);
 
-    // Phase 2B: All-wave parallel dynamic Pull
     decode_pull_1wave_loop(loc, peers_u, P.u_off, num_ranks, active_etot, H, recv_total_u, div_nr, lane_id);
     asm volatile("buffer_wbinvl1_vol\n" ::: "memory");
 
-    // Phase 2C-2D: 1-wave BM=16 L1 GEMM (with Dynamic Split-K=2 when tot_blks<=16 & max_ec<=16) + Inline 1-wave Quant
     {
         const int8_t*   w13_ob      = P.w13_ob_tmaj;
         const float*    w13s_tmaj   = P.w13s_tmaj;
@@ -1401,7 +1321,6 @@ __global__ void w4a8_mls_decode_1w_kernel(const MlsFusedParams P)
             const int out_col = int(n_blk) * 128 + band * 32 + cg_ep * 8;
 
             if (use_sk2) {
-                // valid_m <= 16 guaranteed by use_sk2; strict ticket order sk=0 < sk=1 -> 0 deadlock even on 1 CTA!
                 const int half_k = k1_stg >> 1;
                 const int sb = is_sk1 ? half_k : 0;
                 const int se = is_sk1 ? k1_stg : half_k;
@@ -1511,7 +1430,6 @@ __global__ void w4a8_mls_decode_1w_kernel(const MlsFusedParams P)
         }
     }
 
-    // Phase 3: 1-wave BM=16 L2 GEMM (with Dynamic Split-K=2) + Direct BF16 P2P Combine (NO Phase 4!)
     {
         const int8_t*   w2_ob      = P.w2_ob_tmaj;
         const float*    w2s_ob     = P.w2s_ob;
@@ -1572,7 +1490,6 @@ __global__ void w4a8_mls_decode_1w_kernel(const MlsFusedParams P)
                 vec4_int acc[1][4];
                 mls_1wave_bm16_kloop_ob_p3_slice(q_buf + row0 * uint64_t(IH), w2_p, valid_m, lane_id, b0, b1, smem_a, acc, IH, sb, se);
 
-                // l1_a_i8[row0..row0+127] is 100% dead after q_done[pb]>=4; holds 128*H >= 64*H bytes!
                 uint8_t* sk_base = reinterpret_cast<uint8_t*>(l1_a_i8 + row0 * uint64_t(H))
                                  + uint64_t(rem) * 4096ull;
                 const uint64_t lane_ptr = reinterpret_cast<uint64_t>(sk_base) + uint64_t(lane_id) * 16ull;
@@ -1638,7 +1555,6 @@ __global__ void w4a8_mls_decode_1w_kernel(const MlsFusedParams P)
         asm volatile("buffer_wbinvl1_vol\n" ::: "memory");
     }
 
-    // Phase 5: Direct BF16 TopK-Sum + Non-Blocking Slot Retirement
     {
         const float* topk_w = reinterpret_cast<const float*>(ld_u64_smem(&loc->phase_args[7]));
         const FastDivU32 div_l2 = FastDivU32::unpack_u64(P.div_l2_pk);
@@ -1655,11 +1571,6 @@ __global__ void w4a8_mls_decode_1w_kernel(const MlsFusedParams P)
     }
 }
 
-// ============================================================================
-// KERNEL 2: Generic 4-Wave (256t) Decode Kernel (BM=16/32/64, 3-deep B, 8 KiB LDS)
-//   - kBf16Combine=true : Direct BF16 P2P Combine (no Phase 4)
-//   - kBf16Combine=false: INT8-Blk256 Combine (100% wire-compatible with Prefill!)
-// ============================================================================
 template <bool kBf16Combine, bool kFastMath>
 __launch_bounds__(256, 6)
 __global__ void w4a8_mls_decode_4w_kernel(const MlsFusedParams P)
@@ -1679,7 +1590,6 @@ __global__ void w4a8_mls_decode_4w_kernel(const MlsFusedParams P)
     __syncthreads();
     const uint32_t sm_idx = __builtin_hcu_readfirstlane(sm_ctl[0]);
 
-    // Phase 0-1B + Phase 2B (scoped so MlsFusedParams P does not stay live into GEMM phases!)
     uint32_t tot_blks = 0u;
     {
         LocalWorkHeader* loc = loc_g;
@@ -1710,13 +1620,11 @@ __global__ void w4a8_mls_decode_4w_kernel(const MlsFusedParams P)
         const int active_etot       = num_ranks * P.epr;
         const FastDivU32 div_nr     = FastDivU32::unpack_u64(P.div_nr_pk);
 
-        // Phase 2B: All 4 warps of every CTA dynamically pull in parallel (zero barrier)
         decode_pull_1wave_loop(loc, peers_u, P.u_off, num_ranks, active_etot, P.H, recv_total_u, div_nr, lane_id);
         __syncthreads();
         asm volatile("buffer_wbinvl1_vol\n" ::: "memory");
     }
 
-    // Phase 2C-2D: 4-wave adaptive BM=16/32/64 L1 GEMM + Inline 4-wave Quant
     {
         LocalWorkHeader* loc = loc_g;
         const int8_t*   w13_ob      = reinterpret_cast<const int8_t*>(ld_u64_smem(&loc->phase_args[0]));
@@ -1772,7 +1680,6 @@ __global__ void w4a8_mls_decode_4w_kernel(const MlsFusedParams P)
             const int8_t* wb_p  = w13_ob + (int64_t(e) * n_blk_l1 + n_blk) * (int64_t(k1_stg) * 8ll * 1024ll);
             const float*  wbs_p = w13s_tmaj + (int64_t(e) * n_blk_l1 + n_blk) * 256ll;
 
-            // Load weight scales INSIDE l1_store (after K-loop) so bs_g/bs_u do not consume 16 VGPRs during K-loop!
             auto l1_store = [&](auto& acc, uint64_t rbase, int vm) {
                 constexpr int MT = sizeof(acc) / sizeof(acc[0]);
                 int r_ep = lane_id & 15, cg_ep = lane_id >> 4;
@@ -1858,7 +1765,6 @@ __global__ void w4a8_mls_decode_4w_kernel(const MlsFusedParams P)
         }
     }
 
-    // Phase 3: 4-wave adaptive BM=16/32/64 L2 GEMM
     {
         LocalWorkHeader* loc = loc_g;
         const int8_t*   w2_ob         = reinterpret_cast<const int8_t*>(ld_u64_smem(&loc->phase_args[2]));
@@ -2020,7 +1926,6 @@ __global__ void w4a8_mls_decode_4w_kernel(const MlsFusedParams P)
         }
     }
 
-    // Phase 4 (ONLY for kBf16Combine == false: PD-colocated INT8-Blk256 comb_sc Push)
     if constexpr (!kBf16Combine) {
         LocalWorkHeader* loc = loc_g;
         uint8_t* const* peers_u = reinterpret_cast<uint8_t* const*>(ld_u64_smem(&loc->phase_args[4]));
@@ -2111,7 +2016,6 @@ __global__ void w4a8_mls_decode_4w_kernel(const MlsFusedParams P)
         asm volatile("buffer_wbinvl1_vol\n" ::: "memory");
     }
 
-    // Phase 5: TopK-Sum + Non-Blocking Slot Retirement
     {
         LocalWorkHeader* loc = loc_g;
         const uint8_t* my_c      = reinterpret_cast<const uint8_t*>(ld_u64_smem(&loc->phase_args[6]));

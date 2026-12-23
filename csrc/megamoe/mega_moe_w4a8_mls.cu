@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 // Host launch, GPU weight repack, and Python bindings for gfx938 W4A8 MLS
-// (zero-grid-sync hang_fix) MegaMoE Prefill.
+// (zero-grid-sync hang_fix) MegaMoE prefill and decode.
 
 #if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx938__)
 #error "W4A8 MLS MegaMoE requires the gfx938 device target"
@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string_view>
+#include <optional>
 #include <tuple>
 #include <vector>
 
@@ -25,6 +26,7 @@
 #include "kernels/w4a8_mls/mega_moe_preprocess_w4a8_mls.cuh"
 #include "kernels/w4a8_mls/mega_moe_kernel_w4a8_mls.cuh"
 #include "kernels/w4a8_mls/mega_moe_decode_w4a8_mls.cuh"
+#include "kernels/w4a8_mls/decode_fixed.cuh"
 
 namespace deep_gemm::mega::w4a8_mls {
 
@@ -82,6 +84,11 @@ static pybind11::dict w4a8_mls_layout_sizes(
     const auto l_off = LocalWorkOffsets::compute(num_ranks, epr, t_max, num_topk, hidden, ih);
 
     pybind11::dict d;
+    if (fixed::supports(num_ranks, num_experts, t_max, num_topk, hidden, ih)) {
+        d["fixed_peer_bytes"] = wave6::Peer::bytes(epr);
+        d["fixed_local_bytes"] = sizeof(fixed::Scratch);
+        d["fixed_base_offset"] = offsetof(fixed::Scratch, reserve) + offsetof(wave6::RankReservation, base);
+    }
     d["uncached_bytes"]  = static_cast<int64_t>(u_off.total_bytes);
     d["combine_bytes"]   = static_cast<int64_t>(c_off.total_bytes);
     d["local_bytes"]     = static_cast<int64_t>(l_off.total_bytes);
@@ -345,7 +352,8 @@ static void w4a8_mls_launch(
     int t_max,
     int num_topk,
     float activation_clamp,
-    bool fast_math)
+    bool fast_math,
+    std::optional<torch::Tensor> fixed_buf)
 {
     require_mls_gfx938();
     TORCH_CHECK(activation_clamp >= 0.0f, "activation_clamp must be >= 0");
@@ -443,6 +451,26 @@ static void w4a8_mls_launch(
     P.clamp_val   = activation_clamp;
 
     if (use_decode) {
+        // All ranks select the same dispatch protocol, even with unequal T.
+        const char* impl = std::getenv("DG_W4A8_MLS_DECODE_IMPL");
+        const std::string_view variant = impl && *impl ? impl : "opt";
+        TORCH_CHECK(variant == "original" || variant == "opt",
+                    "DG_W4A8_MLS_DECODE_IMPL must be original or opt, got ", variant);
+        if (variant == "opt" && fixed_buf && fast_math && use_bf16 && decode_mode != 1 &&
+            num_cu == 72 && fixed::supports(num_ranks, num_experts, t_max, num_topk, hidden, ih)) {
+            TORCH_CHECK(fixed_buf->is_contiguous() && fixed_buf->device() == y.device() &&
+                        fixed_buf->scalar_type() == torch::kUInt8 &&
+                        fixed_buf->numel() == sizeof(fixed::Scratch),
+                        "Invalid fixed-slot decode workspace");
+            auto kernel = w4a8_mls_decode_4w_opt_fixed_kernel;
+            int occ = 0;
+            mls_hip_check(hipOccupancyMaxActiveBlocksPerMultiprocessor(&occ, kernel, 256, 0));
+            TORCH_CHECK(occ * num_cu >= fixed::Grid, "Fixed decode needs three resident CTAs/CU, got ", occ);
+            kernel<<<fixed::Grid, 256, 0, stream>>>(P,
+                reinterpret_cast<fixed::Scratch*>(fixed_buf->data_ptr()));
+            mls_hip_check(hipGetLastError());
+            return;
+        }
         const bool want_1w = use_bf16 && (
             (decode_mode == 1) ||
             ((decode_mode < 0) && (T <= 128) && (int64_t(T) * num_topk <= 2ll * epr)));
@@ -451,8 +479,7 @@ static void w4a8_mls_launch(
                 int occ = 0;
                 mls_hip_check(hipOccupancyMaxActiveBlocksPerMultiprocessor(&occ, kernel_fn, 64, 0));
                 if (occ < 1) occ = 1;
-                // Cap at 8 1-wave CTAs/CU (2 waves/SIMD): saturates HBM BW while avoiding
-                // severe L2 atomic contention & retirement tail seen at 28 CTAs/CU (+156us at T=1!).
+
                 const int cap_occ = std::min(occ, 8);
                 const int grid = (dec_grid_ovr > 0) ? dec_grid_ovr : (cap_occ * num_cu);
                 kernel_fn<<<grid, 64, 0, stream>>>(P);
@@ -465,8 +492,7 @@ static void w4a8_mls_launch(
                 int occ = 0;
                 mls_hip_check(hipOccupancyMaxActiveBlocksPerMultiprocessor(&occ, kernel_fn, 256, 0));
                 if (occ < 1) occ = 1;
-                // Cap at 4 4-wave CTAs/CU (4 waves/SIMD): saturates HBM BW while avoiding
-                // extra L2 atomic contention & cache thrashing at 6 CTAs/CU (+10-28us across T=1..256).
+
                 const int cap_occ = std::min(occ, 4);
                 const int grid = (dec_grid_ovr > 0) ? dec_grid_ovr : (cap_occ * num_cu);
                 kernel_fn<<<grid, 256, 0, stream>>>(P);
@@ -565,6 +591,7 @@ static pybind11::dict w4a8_mls_query_occupancy() {
     q("decode_1w_fm0",        w4a8_mls_decode_1w_kernel<false>, 64);
     q("decode_4w_bf16_fm1",   w4a8_mls_decode_4w_kernel<true,  true>,  256);
     q("decode_4w_bf16_fm0",   w4a8_mls_decode_4w_kernel<true,  false>, 256);
+    q("decode_4w_opt_fixed", w4a8_mls_decode_4w_opt_fixed_kernel, 256);
     q("decode_4w_i8_fm1",     w4a8_mls_decode_4w_kernel<false, true>,  256);
     q("decode_4w_i8_fm0",     w4a8_mls_decode_4w_kernel<false, false>, 256);
     return d;
@@ -579,6 +606,11 @@ void register_w4a8_mls_bindings(pybind11::module& m) {
     m.def("w4a8_mls_repack_weights", &w4a8_mls_repack_weights);
     m.def("w4a8_mls_prepare_and_preprocess", &w4a8_mls_prepare_and_preprocess);
     m.def("w4a8_mls_launch", &w4a8_mls_launch,
+          pybind11::arg("y"), pybind11::arg("w13_ob"), pybind11::arg("w2_ob"),
+          pybind11::arg("w13s_tmaj"), pybind11::arg("w2s_ob"), pybind11::arg("local_buf"),
+          pybind11::arg("rank"), pybind11::arg("num_ranks"), pybind11::arg("num_experts"),
+          pybind11::arg("t_max"), pybind11::arg("num_topk"), pybind11::arg("activation_clamp"),
+          pybind11::arg("fast_math"), pybind11::arg("fixed_buf") = pybind11::none(),
           pybind11::call_guard<pybind11::gil_scoped_release>());
     m.def("w4a8_mls_query_occupancy", &w4a8_mls_query_occupancy);
 }
