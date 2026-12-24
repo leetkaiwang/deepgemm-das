@@ -34,6 +34,20 @@ class DecodeSummaryTest(unittest.TestCase):
             result = summarize(self.log, groups=1, rounds=3, iterations=30)
         self.assertEqual(result, {"original": 4, "opt": 2})
 
+    def test_queued_rounds(self):
+        log = self.log.read_text().replace("pairs=30", "replays=30")
+        log = log.replace('"graph": true', '"graph": true, "timing": "queued"')
+        self.log.write_text(log)
+        output = io.StringIO()
+        with redirect_stdout(output):
+            result = summarize(self.log, groups=1, rounds=3, iterations=30)
+        self.assertEqual(result, {"original": 4, "opt": 2})
+        self.assertIn("90 queued replays per implementation", output.getvalue())
+        self.assertNotIn("pairs", output.getvalue())
+        self.log.write_text(log.replace('"queued"', '"legacy"', 1))
+        with self.assertRaises(ValueError):
+            summarize(self.log)
+
     def test_reject_invalid_runs(self):
         log = self.log.read_text()
         for marker in ("bit_exact=1", "test rank 7 PASS", "[decode-check]",

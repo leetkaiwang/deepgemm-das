@@ -8,7 +8,7 @@ The [fixed-slot kernel](../csrc/megamoe/kernels/w4a8_mls/decode_fixed.cuh)
 uses rank-aggregated push dispatch and K128 GEMMs in 216 persistent CTAs.
 The test uses Decode4W, BF16 peer return and fast math. For a standalone
 baseline, set `DG_W4A8_MLS_DECODE_IMPL=original` on every rank before buffer
-allocation. The paired test sets this override for the baseline capture and
+allocation. The comparison sets this override for the baseline capture and
 clears it to exercise the default OPT selector.
 
 ## Inputs
@@ -38,18 +38,25 @@ five load measures. Heavy uses the export's maximum peak receive load.
 python3 op_test/compare_w4a8_decode.py --fixtures fixtures --output /tmp/decode-graphs-$(date +%s)
 ```
 
-Each workload runs **three rounds of 30 timed pairs** in one worker group.
-Each round captures a new HIP graph for each implementation using shared inputs,
-packed weights and IPC buffers. Each capture follows 10 eager warmups.
-Ten warmup pairs precede timing. Timed pairs alternate original-first and
-OPT-first. GPU events enclose a single replay. Barriers, reductions and
-bitwise output checks run outside the events.
+Each workload runs **three rounds of 160 queued replays per implementation** in
+one worker group. Each round captures a new single-forward HIP graph per
+implementation on the same inputs, weights and IPC buffers. A capture follows
+10 eager warmups. Each graph runs 10 untimed warmup replays. A rank barrier
+precedes each timed block. Every replay has a separate pair of GPU events.
+The host enqueues the entire block before synchronizing and reading events.
+Original runs first in odd rounds and OPT runs first in even rounds.
+
+The harness compares the final timed outputs bitwise and checks both buffer
+slots with two additional untimed replays per implementation on all ranks.
+The independent numerical reference and kernel trace checks stay outside
+timing. Intermediate timed outputs are overwritten on each replay.
 
 For each implementation take the maximum rank time for each replay, then
-the median of the 30 times in each round, then the median of those three
-medians. Latency reduction is `100 * (1 - OPT / original)`. Pooled p95 and pair
-wins are secondary statistics. Each workload includes 90 timed replays per
-implementation. Across four workloads this gives 720 timed forwards.
+the median of the 160 times in each round, then the median of those three
+medians. Latency reduction is `100 * (1 - OPT / original)`. Pooled p95 is
+reported over all 480 observations per implementation. The four workloads
+run 3,840 timed forwards. These measurements describe steady-state graph
+execution. Host-paced request latency requires a separate test.
 
 Use `--rounds`, `--iterations` and `--warmup` to override the defaults.
 `--repeats` starts additional worker groups when set above one. The summary

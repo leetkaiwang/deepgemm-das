@@ -1,4 +1,4 @@
-"""Validate paired C256 decode logs and report the median of round medians."""
+"""Validate C256 decode logs and report the median of round medians."""
 import argparse
 from collections import Counter
 import json
@@ -23,7 +23,7 @@ def summarize(path, *, groups=None, rounds=None, iterations=None):
     checks = re.findall(r"^\[decode-check\] rank=0 pass=1 impl=(\w+) ", log, re.M)
     if checks != ["original", "opt"] * trials:
         raise ValueError(f"{path}: missing kernel trace checks")
-    pairs = re.findall(r"^\[c256-compare\] bit_exact=1 ranks=(\d+) pairs=(\d+) ", log, re.M)
+    blocks = re.findall(r"^\[c256-compare\] bit_exact=1 ranks=(\d+) (?:pairs|replays)=(\d+) ", log, re.M)
     records = [json.loads(line.split(" ", 1)[1]) for line in log.splitlines()
                if line.startswith("[c256-events] ")]
     declared = re.findall(r"^\[c256-rounds\] rounds=(\d+) iterations=(\d+) ", log, re.M)
@@ -41,10 +41,10 @@ def summarize(path, *, groups=None, rounds=None, iterations=None):
     if rounds is not None and reported_rounds != rounds:
         raise ValueError(f"{path}: unexpected rounds per worker group")
     total = trials * reported_rounds
-    if not total or len(pairs) != total or len(records) != 2 * total:
+    if not total or len(blocks) != total or len(records) != 2 * total:
         raise ValueError(f"{path}: incomplete comparison")
     samples = {"original": [], "opt": []}
-    for i, (nranks, count) in enumerate(pairs):
+    for i, (nranks, count) in enumerate(blocks):
         for j, impl in enumerate(samples):
             result = records[2 * i + j]
             times = result["max_rank_ms"]
@@ -56,9 +56,11 @@ def summarize(path, *, groups=None, rounds=None, iterations=None):
             samples[impl].append(times)
     medians = {name: [median(r) for r in runs] for name, runs in samples.items()}
     result = {name: median(values) for name, values in medians.items()}
-    deltas = [b - a for old, new in zip(samples["original"], samples["opt"])
-              for a, b in zip(old, new)]
-    print(f"{path.name}  EP{ep}  {total} rounds  {len(deltas)} timed pairs  "
+    modes = {record.get("timing", "legacy") for record in records}
+    if len(modes) != 1 or not modes <= {"queued", "legacy"}:
+        raise ValueError(f"{path}: inconsistent graph timing methods")
+    print(f"{path.name}  EP{ep}  {total} rounds  {sum(map(len, samples['original']))} "
+          f"{modes.pop()} replays per implementation  "
           f"latency reduction {100 * (1 - result['opt'] / result['original']):+.2f}%")
     for name, runs in samples.items():
         pooled = sorted(t for run in runs for t in run)
@@ -66,7 +68,6 @@ def summarize(path, *, groups=None, rounds=None, iterations=None):
         values = ", ".join(f"{v*1000:.2f}" for v in medians[name])
         print(f"  {name:8} median of medians {result[name]*1000:7.2f} us  "
               f"rounds [{values}] us  pooled p95 {p95*1000:7.2f} us")
-    print(f"  opt faster in {sum(d < 0 for d in deltas)}/{len(deltas)} pairs")
     return result
 
 

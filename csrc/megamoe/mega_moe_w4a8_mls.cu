@@ -412,7 +412,10 @@ static void w4a8_mls_launch(
     // Decode mode selection:
     //   DG_W4A8_MLS_DECODE: -1=auto, 0=force prefill, 1=force Decode1W, 4=force Decode4W
     //   DG_W4A8_MLS_DECODE_BF16: -1=auto (true iff t_max <= 256), 0=INT8-Blk256, 1=BF16
-    const int decode_mode = mls_env_int("DG_W4A8_MLS_DECODE", -1);
+    // Use the shared capacity so uneven DP batches agree on the peer protocol.
+    const int decode_cap = mls_env_int("DG_W4A8_MLS_DECODE_MAX_CAPACITY", 0);
+    const int decode_mode = (decode_cap > 0 && t_max > decode_cap)
+                          ? 0 : mls_env_int("DG_W4A8_MLS_DECODE", -1);
     const int bf16_ovr    = mls_env_int("DG_W4A8_MLS_DECODE_BF16", -1);
     const bool use_bf16   = (decode_mode == 0)
                           ? false
@@ -466,6 +469,12 @@ static void w4a8_mls_launch(
             int occ = 0;
             mls_hip_check(hipOccupancyMaxActiveBlocksPerMultiprocessor(&occ, kernel, 256, 0));
             TORCH_CHECK(occ * num_cu >= fixed::Grid, "Fixed decode needs three resident CTAs/CU, got ", occ);
+            if (rank == 0 && mls_env_int("DG_W4A8_MLS_LOG_DECODE", 0)) {
+                static thread_local int last = -1;
+                if (last != T) fprintf(stderr, "MLS opt Group8 fixed T=%d experts=%d grid=%d occ=%d\n",
+                                       T, num_experts, fixed::Grid, occ);
+                last = T;
+            }
             kernel<<<fixed::Grid, 256, 0, stream>>>(P,
                 reinterpret_cast<fixed::Scratch*>(fixed_buf->data_ptr()));
             mls_hip_check(hipGetLastError());
@@ -495,6 +504,12 @@ static void w4a8_mls_launch(
 
                 const int cap_occ = std::min(occ, 4);
                 const int grid = (dec_grid_ovr > 0) ? dec_grid_ovr : (cap_occ * num_cu);
+                if (rank == 0 && mls_env_int("DG_W4A8_MLS_LOG_DECODE", 0)) {
+                    static thread_local int last = -1;
+                    if (last != T) fprintf(stderr, "MLS original Decode4W T=%d experts=%d grid=%d bf16=%d\n",
+                                           T, num_experts, grid, int(use_bf16));
+                    last = T;
+                }
                 kernel_fn<<<grid, 256, 0, stream>>>(P);
                 mls_hip_check(hipGetLastError());
             };

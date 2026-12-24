@@ -1,4 +1,4 @@
-// Persistent C256, gfx938, same-node IPC. The host checks full grid residency.
+// Persistent gfx938 decode, IPC or HIP fabric. The host checks full grid residency.
 #pragma once
 #include "mega_moe_decode_w4a8_mls.cuh"
 #include "decode_gemm_k128.cuh"
@@ -18,14 +18,16 @@ constexpr int Shards = 4, Stride = 256 / sizeof(u32);
 static_assert(Grid % Shards == 0);
 
 inline bool supports(int ranks, int experts, int capacity, int topk, int hidden, int ih) {
-    return experts == wave6::E && topk == wave6::K && hidden == H && ih == IH &&
-           ((ranks == 8 && capacity == 192) || (ranks == 16 && capacity == 128));
+    const bool layout = (experts == wave6::E && (ranks == 8 || ranks == 16 || ranks == 32)) ||
+                        (experts == 448 && ranks == 32);
+    return layout && topk == wave6::K && hidden == H && ih == IH &&
+           (capacity == 64 || capacity == 128 || capacity == 192);
 }
 
-// First 16 pointers and the -1 sentinel range are initialized at allocation.
+// First 32 pointers and the -1 sentinel range are initialized at allocation.
 // A separate local allocation survives alternating original and opt replays.
 struct alignas(256) Scratch {
-    wave6::Peer* peers[16];
+    wave6::Peer* peers[32];
     wave6::RankReservation reserve;
     wave6::Plan plan;
     alignas(256) uint64_t ready[wave6::MaxTiles];  // epoch:48 | group:16
@@ -176,10 +178,23 @@ __device__ __forceinline__ void serve(const MlsFusedParams& p, Scratch* s,
             asm volatile("buffer_wbinvl1_vol" ::: "memory");
         }
         u32 desc = ld_u32_smem(s->plan.work + g);
-        u32 first = desc >> 2, tail = desc & 3;
+        u32 first = (desc & 0xffffu) >> 2, tail = desc & 3;
+        u32 col = i - pos * Tiles;
+        if constexpr (First) {
+            // Transpose the 8 x 18 claims within a complete same-expert block.
+            // Completion and quantization must use the physical group.
+            const u32 tag = desc >> 16;
+            if (tag) {
+                const u32 sub = tag - 1, linear = sub * Tiles + col;
+                const u32 m = linear % wave6::GroupWidth;
+                col = linear / wave6::GroupWidth;
+                g = g - sub + m;
+                first = first - 4 * sub + 4 * m;
+            }
+        }
         auto tile = s->plan.dense + first;
         Job t{int(ld_u32_smem(&tile->expert))-p.rank*p.epr, int(ld_u32_smem(&tile->input_row)),
-              int(first*16), int(tail*16 + ld_u32_smem(&tile[tail].valid)), int(i-pos*Tiles)};
+              int(first*16), int(tail*16 + ld_u32_smem(&tile[tail].valid)), int(col)};
         u32 next = 0;
         if (tail==0) compute<First,16>(p,inbox,peers_c,t,lds,w,lane,head,next);
         else if (tail==1) compute<First,32>(p,inbox,peers_c,t,lds,w,lane,head,next);
@@ -252,7 +267,7 @@ void w4a8_mls_decode_4w_opt_fixed_kernel(const MlsFusedParams p, fixed::Scratch*
     auto weights = reinterpret_cast<uint32_t*>(src + p.u_off.off_in_topk_w);
     wave6::Input in{&s->reserve, reinterpret_cast<int8_t*>(src + p.u_off.off_in_i8),
         reinterpret_cast<uint2*>(src + p.u_off.off_in_sfrsum),
-        reinterpret_cast<int64_t*>(src + p.u_off.off_in_topk_idx), weights, s->peers};
+        reinterpret_cast<int64_t*>(src + p.u_off.off_in_topk_idx), weights, s->peers, p.epr};
     wave6::stream_dispatch(in, &s->plan, p.rank, p.num_ranks, p.T);
     __syncthreads();
     fixed::serve<true>(p,s,nullptr,lds,epoch);

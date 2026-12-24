@@ -15,11 +15,11 @@ def main():
     parser.add_argument("--graph", action="store_true", help="Time HIP graph replay after the eager kernel check")
     parser.add_argument("--impl", choices=("original", "opt", "compare"),
                         default=os.environ.get("DG_W4A8_MLS_DECODE_IMPL") or "opt",
-                        help="Decode4W kernel, or compare both with paired HIP graph replays")
+                        help="Decode4W kernel, or compare both with queued HIP graph replays")
     parser.add_argument("--repeats", type=int, help="Fresh worker groups (default 1 for compare, 3 otherwise)")
     parser.add_argument("--rounds", type=int, help="Rounds in the same worker group (compare only, default 3)")
     parser.add_argument("--warmup", type=int, default=10, help="Warmup iterations per implementation before timing")
-    parser.add_argument("--iterations", type=int, default=30, help="Timed iterations per implementation per round")
+    parser.add_argument("--iterations", type=int, default=160, help="Timed iterations per implementation per round")
     args = parser.parse_args()
     if args.repeats is None:
         args.repeats = 1 if args.impl == "compare" else 3

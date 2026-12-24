@@ -3,7 +3,11 @@
 // Included by dispatch_wave6.cuh inside namespace wave6.
 // One token per wave for the C256 grids.
 __device__ __forceinline__ void send(Input in, int rank, int ep, int lane, bool early = false, int tokens = -1) {
+#ifdef DG_WAVE6_FUSED
+    const int experts = in.epr;
+#else
     const int experts = ep == 8 ? 48 : 24;
+#endif
     const int wave = int(threadIdx.x) / 64;
     const int token = int(blockIdx.x) - 1 + wave * (int(gridDim.x) - 1);
     // This schedule has at most one row per wave for both supported grids.
@@ -28,9 +32,10 @@ __device__ __forceinline__ void send(Input in, int rank, int ep, int lane, bool 
     }
     // Force the four independent metadata reads ahead of slot reservation.
     asm volatile("" : "+v"(indexed), "+v"(weight) : "v"(sf.x), "v"(sf.y) : "memory");
-    const bool valid = unsigned(expert) < E;
-    const u32 owner16 = (valid ? unsigned(expert) : 0u) / 24u;
-    const int dst = ep == 8 ? owner16 >> 1 : owner16;
+    const bool valid = unsigned(expert) < unsigned(ep * experts);
+    const u32 id = valid ? unsigned(expert) : 0u;
+    const int dst = ep == 32 ? (experts == 14 ? id / 14u : id / 12u)
+                             : (ep == 8 ? id / 48u : id / 24u);
     const int local = expert - dst * experts;
     const uintptr_t address = __shfl(static_cast<unsigned long long>(indexed), dst, 64);
     Peer* peer = reinterpret_cast<Peer*>(address);
@@ -67,7 +72,7 @@ __device__ __forceinline__ void send(Input in, int rank, int ep, int lane, bool 
     int cta = int(blockIdx.x) - 1;
     int dest = (DG_WAVE6_AGG == 1 ? cta : cta + wave * (int(gridDim.x) - 1)) & (ep - 1);
     uintptr_t target_peer = __shfl(static_cast<unsigned long long>(indexed), dest, 64);
-    reserve_ranges(reinterpret_cast<Peer*>(target_peer), ep, in.ws, wave, lane, early);
+    reserve_ranges(reinterpret_cast<Peer*>(target_peer), ep, in.ws, wave, lane, experts, early);
     if (!active) return;
     if (valid) {
         u32 base = get_base(in.ws, expert);

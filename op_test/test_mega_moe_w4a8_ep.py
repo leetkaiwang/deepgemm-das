@@ -760,14 +760,31 @@ def _c256_event_stats(elapsed, warmup, use_graph, impl):
     if dist.get_rank() == 0:
         print("[c256-events] " + json.dumps({
             "warmup": warmup, "iterations": n, "graph": use_graph, "impl": impl,
+            "timing": "queued" if use_graph else "eager",
             "max_rank_ms": samples, "median_ms": median, "p95_ms": p95,
         }), flush=True)
     return {"max_rank_median": median, "max_rank_p95": p95}
 
 
+def _queue_c256_graph(graph, warmup, iters):
+    """Keep the host off the critical path between single-forward HIP graphs."""
+    starts = [torch.cuda.Event(enable_timing=True) for _ in range(iters)]
+    ends = [torch.cuda.Event(enable_timing=True) for _ in range(iters)]
+    for _ in range(warmup):
+        graph.replay()
+    torch.cuda.synchronize()
+    dist.barrier()
+    for start, end in zip(starts, ends):
+        start.record()
+        graph.replay()
+        end.record()
+    torch.cuda.synchronize()
+    return [start.elapsed_time(end) for start, end in zip(starts, ends)]
+
+
 def bench_gpu(fn, *args, warmup=BENCH_WARMUP, iters=BENCH_ITERS,
               barrier_fn=None, use_graph=False, profile_tag=None, max_rank_events=False, **kwargs):
-    """W8A8-aligned timing: warmup/iters, per-iter dist.barrier, CUDA graph."""
+    """Queue C256 graphs and retain the normal iteration barrier for other tests."""
     for _ in range(warmup):
         out = fn(*args, **kwargs)
     torch.cuda.synchronize()
@@ -779,31 +796,26 @@ def bench_gpu(fn, *args, warmup=BENCH_WARMUP, iters=BENCH_ITERS,
             out = fn(*args, **kwargs)
         torch.cuda.synchronize()
         _BENCH_GRAPHS.append(graph)
-        if max_rank_events:
-            for _ in range(warmup):
-                if barrier_fn is not None:
-                    barrier_fn()
-                graph.replay()
-            torch.cuda.synchronize()
     if dist.is_initialized() and dist.get_rank() == 0:
         print(f"[bench-mode] {fn.__name__}: {'cuda_graph' if graph is not None else 'eager'}",
               flush=True)
 
-    starts = [torch.cuda.Event(enable_timing=True) for _ in range(iters)]
-    ends = [torch.cuda.Event(enable_timing=True) for _ in range(iters)]
-    for i in range(iters):
-        if barrier_fn is not None:
-            barrier_fn()
-        starts[i].record()
-        if graph is not None:
-            graph.replay()
-        else:
-            out = fn(*args, **kwargs)
-        ends[i].record()
-        if max_rank_events and graph is not None:
-            ends[i].synchronize()
-    torch.cuda.synchronize()
-    elapsed = [s.elapsed_time(e) for s, e in zip(starts, ends)]
+    if max_rank_events and graph is not None:
+        elapsed = _queue_c256_graph(graph, warmup, iters)
+    else:
+        starts = [torch.cuda.Event(enable_timing=True) for _ in range(iters)]
+        ends = [torch.cuda.Event(enable_timing=True) for _ in range(iters)]
+        for i in range(iters):
+            if barrier_fn is not None:
+                barrier_fn()
+            starts[i].record()
+            if graph is not None:
+                graph.replay()
+            else:
+                out = fn(*args, **kwargs)
+            ends[i].record()
+        torch.cuda.synchronize()
+        elapsed = [s.elapsed_time(e) for s, e in zip(starts, ends)]
     times = sorted(elapsed)
     stats = {
         "median": times[iters // 2],
@@ -942,7 +954,7 @@ def _verify_c256_decode(fused_args, local_device):
         raise RuntimeError("Profiler did not confirm W4A8 MLS Decode4W")
 
 
-def _compare_c256_round(fused_args, local_device, warmup, iters, trace):
+def _compare_c256_round(fused_args, local_device, warmup, iters, trace, reverse=False):
     """Capture both implementations against the same inputs and IPC epoch ring."""
     key = "DG_W4A8_MLS_DECODE_IMPL"
     original_y, sym_buf = fused_args[-2:]
@@ -971,27 +983,22 @@ def _compare_c256_round(fused_args, local_device, warmup, iters, trace):
         os.environ.pop(key, None)
 
     order = ("original", "opt")
-    elapsed = {impl: [] for impl in order}
-    start, end = (torch.cuda.Event(enable_timing=True) for _ in range(2))
-    matched = torch.ones((), device=original_y.device, dtype=torch.int32)
-    for i in range(-warmup, iters):
-        # Swap the first runner each pair to balance ordering and cache effects.
-        for impl in (order if i % 2 == 0 else order[::-1]):
-            dist.barrier()
-            start.record()
+    run_order = order[::-1] if reverse else order
+    elapsed = {impl: _queue_c256_graph(graphs[impl], warmup, iters) for impl in run_order}
+
+    # Check the final timed outputs, then both epoch slots in untimed replays.
+    expected = original_y.view(torch.int16).clone()
+    matched = (outputs["opt"].view(torch.int16) == expected).all().int()
+    for impl in order:
+        for _ in range(2):
             graphs[impl].replay()
-            end.record()
-            end.synchronize()
-            if i >= 0:
-                elapsed[impl].append(start.elapsed_time(end))
-        # Compare every BF16 bit, including signed zero, outside both events.
-        matched &= (original_y.view(torch.int16) == outputs["opt"].view(torch.int16)).all().int()
+            matched &= (outputs[impl].view(torch.int16) == expected).all().int()
     dist.all_reduce(matched, op=dist.ReduceOp.MIN)
     if not matched.item():
         raise RuntimeError("Original and opt Decode4W graph outputs differ")
     stats = {impl: _c256_event_stats(elapsed[impl], warmup, True, impl) for impl in order}
     if dist.get_rank() == 0:
-        print(f"[c256-compare] bit_exact=1 ranks={dist.get_world_size()} pairs={iters} "
+        print(f"[c256-compare] bit_exact=1 ranks={dist.get_world_size()} replays={iters} first={run_order[0]} "
               f"original_ms={stats['original']['max_rank_median']:.6f} "
               f"opt_ms={stats['opt']['max_rank_median']:.6f}", flush=True)
     return stats, outputs["opt"]
@@ -1004,7 +1011,8 @@ def _compare_c256_graphs(fused_args, local_device, warmup, iters):
         raise ValueError("DG_C256_ROUNDS must be positive")
     samples = {"original": [], "opt": []}
     for r in range(rounds):
-        stats, output = _compare_c256_round(fused_args, local_device, warmup, iters, trace=(r == 0))
+        stats, output = _compare_c256_round(fused_args, local_device, warmup, iters, trace=(r == 0),
+                                             reverse=bool(r % 2))
         for name in samples:
             samples[name].append(stats[name]["max_rank_median"])
     original = median(samples["original"])

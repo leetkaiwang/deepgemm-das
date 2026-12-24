@@ -83,7 +83,7 @@ class W4A8Mls:
 
         # A single fixed-slot inbox is shared by both decode epochs.
         self.fixed_buf = None
-        want_fixed = (not use_fabric
+        want_fixed = ((not use_fabric or ranks == 32)
                       and os.environ.get("DG_W4A8_MLS_DECODE_IMPL") != "original"
                       and os.environ.get("DG_W4A8_MLS_DECODE") not in ("0", "1")
                       and os.environ.get("DG_W4A8_MLS_DECODE_BF16") != "0")
@@ -219,7 +219,7 @@ class W4A8Mls:
                 f"cached_combine={int(cached_combine)}): "
                 f"P2P={total_ipc_mb:.2f} MB (2-slot ring), "
                 f"Local={(local_bytes + (self.fixed_buf.numel() if self.fixed_buf is not None else 0)) / (1024 * 1024):.2f} MB (1-slot), "
-                f"ranks={ranks} experts={owner.num_experts} "
+                f"fixed_group={8 if fixed_bytes else 0} ranks={ranks} experts={owner.num_experts} "
                 f"T_max={owner.num_max_tokens_per_rank} topk={owner.num_topk} "
                 f"H={owner.hidden} IH={owner.intermediate_hidden}",
                 flush=True,

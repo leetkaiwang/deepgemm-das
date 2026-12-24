@@ -4,12 +4,12 @@ struct alignas(128) LocalCounter {
     u32 count;
 };
 struct alignas(256) RankReservation {
-    LocalCounter counts[E];
-    int base[E];  // -1 until this source has reserved its interval
+    LocalCounter counts[MaxExperts];
+    int base[MaxExperts];  // -1 until this source has reserved its interval
     alignas(128) u32 count_done;
     u32 failed;   // Sticky. Discard the entire run if a progress bound trips.
 };
-static_assert(sizeof(LocalCounter) == 128 && sizeof(RankReservation) == 50944,
+static_assert(sizeof(LocalCounter) == 128 && offsetof(RankReservation, base) == MaxExperts * sizeof(LocalCounter),
               "rank scratch layout");
 
 __device__ __forceinline__ void progress_failure(RankReservation* ws) {
@@ -21,10 +21,9 @@ __device__ __forceinline__ void progress_failure(RankReservation* ws) {
 
 // All dispatcher CTAs participate, including those with no input rows.
 __device__ __forceinline__ void reserve_ranges(Peer* peer, int ep, RankReservation* ws,
-                                                int wave, int lane, bool early = false) {
+                                                int wave, int lane, int width, bool early) {
     const int producers = int(gridDim.x) - 1;
     int cta = int(blockIdx.x) - 1;
-    int width = ep == 8 ? 48 : 24;
     __syncthreads();
     if (!threadIdx.x) {
         __hip_atomic_fetch_add(&ws->count_done, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
@@ -81,7 +80,7 @@ __device__ __forceinline__ u32 get_base(RankReservation* ws, int expert) {
 
 // Only after every local sender exited the offset polling and store loops.
 __device__ __forceinline__ void reset_rank(RankReservation* ws, int lane) {
-    for (int e = lane; e < E; e += 64) {
+    for (int e = lane; e < MaxExperts; e += 64) {
         ws->counts[e].count = 0;
         ws->base[e] = -1;
     }

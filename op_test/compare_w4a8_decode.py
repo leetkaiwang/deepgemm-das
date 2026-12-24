@@ -1,4 +1,4 @@
-"""Compare original and default gfx938 W4A8 decode with paired HIP graph replays."""
+"""Compare original and default gfx938 W4A8 decode with queued HIP graph replays."""
 import argparse
 import os
 from pathlib import Path
@@ -18,7 +18,7 @@ def main():
     parser.add_argument("--output", type=Path, help="New directory for event logs (default: temporary directory)")
     parser.add_argument("--warmup", type=int, default=10, help="Untimed graph replays per implementation")
     parser.add_argument("--rounds", type=int, default=3, help="Graph captures per implementation in each worker group")
-    parser.add_argument("--iterations", type=int, default=30, help="Timed replay pairs per round")
+    parser.add_argument("--iterations", type=int, default=160, help="Timed replays per implementation per round")
     parser.add_argument("--repeats", type=int, default=1, help="Fresh worker groups per case")
     args = parser.parse_args()
     if min(args.warmup, args.rounds, args.iterations, args.repeats) < 1:
@@ -43,7 +43,7 @@ def main():
                    str(args.fixtures / f"{case}.npz"), "--graph", "--impl", "compare",
                    "--warmup", str(args.warmup), "--iterations", str(args.iterations),
                    "--rounds", str(args.rounds), "--repeats", str(args.repeats)]
-            print(f"EP{ep} {case}, {args.repeats} worker group(s), {args.rounds} rounds × {args.iterations} timed pairs", flush=True)
+            print(f"EP{ep} {case}, {args.repeats} worker group(s), {args.rounds} rounds × {args.iterations} queued replays per implementation", flush=True)
             with path.open("x") as log:
                 result = subprocess.run(cmd, env=env, stdout=log, stderr=subprocess.STDOUT)
             if result.returncode:

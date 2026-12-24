@@ -5,15 +5,23 @@
 
 namespace wave6 {
 constexpr int H = 5120, K = 6, E = 384, Rows = 1536, MaxLocal = 48;
-// The fused EP16 allocation rounds 96 rows per rank up to 128.
+constexpr int GroupWidth = 8;
+#ifdef DG_WAVE6_FUSED
+constexpr int MaxExperts = 448;
+#else
+constexpr int MaxExperts = E;
+#endif
+// Each source contributes at most 192 distinct rows per physical expert.
 __host__ __device__ constexpr int slot_rows(int experts) {
 #ifdef DG_WAVE6_FUSED
-    return experts == 24 ? 16 * 128 : Rows;
+    return experts <= 14 ? 32 * 192 : (experts == 24 ? 16 * 192 : Rows);
 #else
     return Rows;
 #endif
 }
-constexpr int Threads = 256, MaxTiles = slot_rows(24) * K / 16 + MaxLocal;
+constexpr int Threads = 256, MaxTiles = slot_rows(12) * K / 16 + MaxLocal;
+static_assert(MaxTiles < (1 << 14), "dense tile index overlaps group tag");
+static_assert((MaxTiles + 3) / 4 + MaxLocal < 1024, "full-group prefix overflow");
 using u32 = uint32_t;
 // All ranks sharing an inbox must use the same layout. The compact-control
 // build keeps the tuned payload offset and changes only the counter stride.
@@ -68,6 +76,9 @@ struct Input {
 #endif
     u32* weights;        // FP32 routing weight bits
     Peer** peers;
+#ifdef DG_WAVE6_FUSED
+    int epr;
+#endif
 };
 struct Tile {
     u32 expert, input_row, valid;  // compact output offset = tile index * 16
@@ -188,8 +199,14 @@ __device__ __forceinline__ void append_batch(Plan* plan, int rank, int experts, 
 #if defined(DG_WAVE6_TUNED)
         #pragma unroll 1
 #endif
-        for (u32 g = 0; g < full; ++g)
-            plan->work[ngroup + (prefix & 1023) + g] = ((first + 4 * g) << 2) | 3;
+        for (u32 g = 0; g < full; ++g) {
+            u32 tag = 0;
+#ifdef DG_WAVE6_FUSED
+            if (g < (n / 64 / GroupWidth) * GroupWidth) tag = 1 + g % GroupWidth;
+#endif
+            plan->work[ngroup + (prefix & 1023) + g] =
+                (tag << 16) | ((first + 4 * g) << 2) | 3;
+        }
         if (tail) {
             u32 index = tail == 3 ? n4 + ((prefix >> 10) & 1023) :
                         tail == 2 ? n4 + n3 + (prefix >> 20) : n4 + n3 + n2 + singles - 1;
@@ -233,7 +250,7 @@ __device__ __forceinline__ void stream_dispatch(Input in, Plan* plan, int rank, 
         return;
     }
     if (lane >= 64) return;
-    const int width = E / ep;
+    const int width = in.epr;
     bool pending = lane < width;
     u32 nt = 0, ng = 0, nr = 0;
     auto inbox = in.peers[rank];
